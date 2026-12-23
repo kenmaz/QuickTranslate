@@ -11,9 +11,12 @@ struct QuickTranslateApp: App {
     }
 }
 
-class AppDelegate: NSObject, NSApplicationDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var hotKeyManager: HotKeyManager!
+    private let hotKeyStatusItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let accessibilitySettingsItem = NSMenuItem(title: "アクセシビリティ設定を開く…", action: #selector(openAccessibilitySettings), keyEquivalent: "")
+    private let inputMonitoringSettingsItem = NSMenuItem(title: "入力監視の設定を開く…", action: #selector(openInputMonitoringSettings), keyEquivalent: "")
     private var translationWindowController: TranslationWindowController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -35,10 +38,49 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(NSMenuItem(title: "翻訳ウインドウを開く", action: #selector(openTranslationWindow), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "クリップボードから翻訳 (⌘C×2)", action: #selector(translateFromClipboard), keyEquivalent: ""))
         menu.addItem(NSMenuItem.separator())
+        menu.addItem(hotKeyStatusItem)
+        menu.addItem(accessibilitySettingsItem)
+        menu.addItem(inputMonitoringSettingsItem)
+        menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "QuickTranslateについて", action: #selector(showAboutPanel), keyEquivalent: ""))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "終了", action: #selector(quitApp), keyEquivalent: "q"))
+        menu.delegate = self
         statusItem.menu = menu
+    }
+
+    /// メニューを開くたびにショートカットの状態を反映する
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        var needsPermission = false
+        switch HotKeyManager.status {
+        case .active:
+            hotKeyStatusItem.title = "⌘C×2: 有効"
+        case .permissionMissing:
+            hotKeyStatusItem.title = "⚠️ ⌘C×2: 権限がありません (下のどちらかを許可)"
+            needsPermission = true
+        case .blockedBySecureInput(let appName):
+            let owner = appName.map { " (おそらく \($0))" } ?? ""
+            hotKeyStatusItem.title = "⚠️ ⌘C×2: 他のアプリ\(owner)がキー入力を保護中のため使えません"
+        case .tapUnavailable:
+            hotKeyStatusItem.title = "⚠️ ⌘C×2: キー入力の監視を開始できません (再試行中)"
+        }
+        accessibilitySettingsItem.isHidden = !needsPermission
+        inputMonitoringSettingsItem.isHidden = !needsPermission
+    }
+
+    @objc private func openAccessibilitySettings() {
+        openPrivacySettings("Privacy_Accessibility")
+    }
+
+    @objc private func openInputMonitoringSettings() {
+        HotKeyManager.requestInputMonitoring()
+        openPrivacySettings("Privacy_ListenEvent")
+    }
+
+    private func openPrivacySettings(_ pane: String) {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     private func setupHotKey() {

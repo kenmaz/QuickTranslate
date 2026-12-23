@@ -17,13 +17,16 @@ class HotKeyManager {
     /// 古くなっていたら有効化せず破棄する (作り直しが重なったときの二重タップ防止)
     private static var generation: UInt64 = 0
     private static var startRetryCount = 0
-    private static let maxStartRetryCount = 10
+    /// この回数までは短い間隔で、それ以降は長い間隔で再試行する
+    private static let fastStartRetryCount = 10
 
     private static var callback: (() -> Void)?
     private static var lastCommandCNanos: UInt64?
     private static var lastRawEventTimestamp: UInt64?
     /// main スレッドからのみ触る (作り直し要求のコアレス用)
     private static var pendingRecreation: DispatchWorkItem?
+    /// main スレッドからのみ触る (再試行の予約を常に 1 件に保つ)
+    private static var pendingStartRetry: DispatchWorkItem?
     // DispatchTime.now().uptimeNanoseconds は単位が常にナノ秒で単調増加 (システム時刻変更の影響を受けない)。
     // CGEvent.timestamp は単位 (ナノ秒 / mach absolute tick) が環境依存なので判定には使わない。
     private static let doubleTapIntervalNanos: UInt64 = 400_000_000
@@ -31,32 +34,75 @@ class HotKeyManager {
 
     func register(callback: @escaping () -> Void) {
         HotKeyManager.callback = callback
-        HotKeyManager.requestAccessibilityThenStart()
+        HotKeyManager.requestPermissionThenStart()
         HotKeyManager.observeWakeAndUnlock()
     }
 
-    /// アクセシビリティ権限を要求し、許可されたらイベントタップを開始する。
+    /// ショートカットが今使えるかどうか。無反応の原因をメニューに出すために使う
+    enum Status {
+        case active
+        case permissionMissing
+        /// 他のアプリが Secure Input を有効にしている間は、どのアプリのイベントタップにもキー入力が届かない
+        case blockedBySecureInput(appName: String?)
+        case tapUnavailable
+    }
+
+    static var status: Status {
+        guard hasListenPermission else { return .permissionMissing }
+        if IsSecureEventInputEnabled() {
+            return .blockedBySecureInput(appName: secureInputAppName())
+        }
+        stateLock.lock()
+        let tap = eventTap
+        stateLock.unlock()
+        guard let tap, CGEvent.tapIsEnabled(tap: tap) else { return .tapUnavailable }
+        return .active
+    }
+
+    /// PID は OS 側の記録が実際と食い違うことがあるので、あくまで目安として表示する。
+    /// 特にバックグラウンドのアプリが有効にすると loginwindow になるため、その場合は不明として扱う
+    private static func secureInputAppName() -> String? {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+              let pid = session["kCGSSessionSecureInputPID"] as? Int32,
+              let app = NSRunningApplication(processIdentifier: pid),
+              app.bundleIdentifier != "com.apple.loginwindow" else { return nil }
+        return app.localizedName
+    }
+
+    /// listenOnly のタップは「入力監視」だけでも動く。管理端末ではアクセシビリティを
+    /// 許可できないことがあるので、どちらか一方があればよいことにする。
+    private static var hasListenPermission: Bool {
+        AXIsProcessTrusted() || CGPreflightListenEventAccess()
+    }
+
+    /// 権限を要求し、許可されたらイベントタップを開始する。
     /// 未許可のまま黙って終了すると「後から権限を付けてもアプリ再起動まで効かない」状態になるため、許可されるまで待つ。
-    private static func requestAccessibilityThenStart() {
-        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        if AXIsProcessTrustedWithOptions(options) {
+    private static func requestPermissionThenStart() {
+        if hasListenPermission {
             startTap()
             return
         }
-        log.notice("accessibility permission not granted; waiting for it")
-        waitForAccessibility()
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(options)
+        log.notice("no permission to listen to key events; waiting for it")
+        waitForPermission()
     }
 
-    private static func waitForAccessibility() {
+    private static func waitForPermission() {
         // 2 回目以降はプロンプトなしで確認する (ダイアログを繰り返し出さないため)
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-            if AXIsProcessTrusted() {
-                log.notice("accessibility permission granted; starting event tap")
+            if hasListenPermission {
+                log.notice("permission granted; starting event tap")
                 startTap()
             } else {
-                waitForAccessibility()
+                waitForPermission()
             }
         }
+    }
+
+    /// 「入力監視」の一覧にアプリを登録させる (要求しないと一覧に出てこない)
+    static func requestInputMonitoring() {
+        _ = CGRequestListenEventAccess()
     }
 
     /// スリープ復帰・画面ロック解除・セッション復帰でタップを作り直す。
@@ -89,8 +135,8 @@ class HotKeyManager {
     }
 
     private static func recreateTap(reason: String) {
-        guard AXIsProcessTrusted() else {
-            log.notice("skip tap recreation (not trusted): \(reason, privacy: .public)")
+        guard hasListenPermission else {
+            log.notice("skip tap recreation (no permission): \(reason, privacy: .public)")
             return
         }
         log.notice("recreating event tap: \(reason, privacy: .public)")
@@ -223,21 +269,26 @@ class HotKeyManager {
     }
 
     /// 権限付与直後などに tapCreate が一時的に失敗することがある。
-    /// 復帰通知が来るまで無反応になってしまうので、少し待って作り直す。
+    /// 諦めるとアプリを再起動するまで無反応になるので、間隔を空けて成功するまで続ける。
     private static func scheduleStartRetry() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-            guard AXIsProcessTrusted() else { return }
-            stateLock.lock()
-            let giveUp = startRetryCount >= maxStartRetryCount
-            if !giveUp { startRetryCount += 1 }
-            let attempt = startRetryCount
-            stateLock.unlock()
-            guard !giveUp else {
-                log.error("giving up event tap creation after \(maxStartRetryCount, privacy: .public) retries")
-                return
+        stateLock.lock()
+        startRetryCount += 1
+        let attempt = startRetryCount
+        stateLock.unlock()
+        let delay: TimeInterval = attempt <= fastStartRetryCount ? 2 : 30
+
+        DispatchQueue.main.async {
+            pendingStartRetry?.cancel()
+            let work = DispatchWorkItem {
+                guard hasListenPermission else {
+                    waitForPermission()
+                    return
+                }
+                log.notice("retrying event tap creation (attempt=\(attempt, privacy: .public))")
+                startTap()
             }
-            log.notice("retrying event tap creation (attempt=\(attempt, privacy: .public))")
-            startTap()
+            pendingStartRetry = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         }
     }
 
